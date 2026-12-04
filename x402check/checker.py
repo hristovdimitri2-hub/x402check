@@ -132,12 +132,11 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
     except requests.exceptions.Timeout:
         rep.latency_ms = round((time.monotonic() - started) * 1000, 1)
         rep.add("TIMEOUT", "SLOW", f"No response within {timeout}s")
-        rep.verdict = "SLOW" if SEVERITY["SLOW"] > SEVERITY[rep.verdict] else rep.verdict
         return rep
     except requests.exceptions.RequestException as e:
         rep.latency_ms = round((time.monotonic() - started) * 1000, 1)
         name = e.__class__.__name__
-        if "Proxy" in name or "ConnectionError" == name:
+        if "Proxy" in name or name == "ConnectionError":
             # Our egress, not their server. Never reported as their failure.
             rep.add("UNCHECKABLE", "INFO",
                     f"Could not reach from this network ({name}); not a finding")
@@ -153,7 +152,7 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
         rep.add("SERVER_ERROR", "DEAD", f"Endpoint returned {resp.status_code}")
         return rep
     if resp.status_code == 404:
-        rep.add("NOT_FOUND", "DEAD", "404 — the route is listed but does not exist")
+        rep.add("NOT_FOUND", "DEAD", "404 - the route is listed but does not exist")
         return rep
     if resp.status_code == 200:
         rep.add(
@@ -162,13 +161,15 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
             "Returns 200 without payment: nothing to charge for, or the paywall is off",
         )
         return rep
-    if resp.status_code in (405, 404, 400) and resp.status_code != 402:
-        # The route may be POST-only or need parameters. Retry before judging.
+
+    # The route may be POST-only or need a body. Retry before judging it.
+    if resp.status_code in (405, 404, 400):
         try:
             alt = requests.post(url, headers=DEFAULT_HEADERS, timeout=timeout,
                                 json={}, allow_redirects=True)
             if alt.status_code == 402:
                 resp = alt
+                rep.http_status = 402
         except requests.exceptions.RequestException:
             pass
 
@@ -207,15 +208,16 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
         rep.add("NO_CHALLENGE", "PROTOCOL", "402 returned but carries no x402 challenge")
         return rep
 
-    # header and body should be the same object
+    # Header and body must state the same payment terms.
     if isinstance(body, dict) and source == "header":
-        # The body may be a superset (human-readable mirrors); it must not
-        # disagree on anything the header actually states.
         diffs = []
-        for k, v in _normalise(challenge).items():
-            # A body that does not restate the field is fine: clients read the
-            # header. Only a field present in both and different is a defect.
-            if k in body and _normalise({k: body[k]})[k] != v:
+        # Only the payment terms matter. `error` is prose ("Payment required"
+        # vs "payment_required" is not a defect), and a body may add
+        # human-readable extras. A field only counts if it is in BOTH.
+        for k in ("x402Version", "accepts"):
+            if k not in challenge or k not in body:
+                continue
+            if _normalise({k: challenge[k]})[k] != _normalise({k: body[k]})[k]:
                 diffs.append(k)
         if diffs:
             rep.add(
@@ -239,7 +241,7 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
     rep.accepts_count = len(accepts)
     v2 = str(rep.x402_version) == "2"
 
-    first_price = None
+    seen_prices = {}   # (network, asset) -> (index, usd)
     for i, acc in enumerate(accepts):
         if not isinstance(acc, dict):
             rep.add("ACCEPT_NOT_OBJECT", "PROTOCOL", f"accepts[{i}] is not an object")
@@ -261,16 +263,22 @@ def check(url: str, timeout: float = 20.0, check_discovery: bool = True) -> Repo
             rep.network = acc.get("network")
             rep.asset = acc.get("asset")
         if price is not None:
-            if first_price is None:
-                first_price = price
-            elif abs(price - first_price) > 1e-9:
-                rep.add(
-                    "INCONSISTENT_PRICES", "MISMATCH",
-                    f"{where} charges ${price} but accepts[0] charges ${first_price}",
-                    field=f"{where}.amount",
-                )
+            # 2000 units of USDC is not comparable with 4000 sats of BTC,
+            # so prices are only compared within one network and asset.
+            key = (str(acc.get("network")), str(acc.get("asset")).lower())
+            if key not in seen_prices:
+                seen_prices[key] = (i, price)
+            else:
+                j, first = seen_prices[key]
+                if abs(price - first) > 1e-9:
+                    rep.add(
+                        "INCONSISTENT_PRICES", "MISMATCH",
+                        f"{where} charges ${price} but accepts[{j}] charges ${first} "
+                        "for the same network and asset",
+                        field=f"{where}.amount",
+                    )
 
-        # v2 requires the EIP-3009 token domain — but only on EVM chains.
+        # v2 requires the EIP-3009 token domain - but only on EVM chains.
         # A Solana entry carries feePayer in extra instead, and is correct
         # without name/version. Requiring them there is a false positive.
         network = str(acc.get("network") or "")
@@ -410,9 +418,12 @@ def _check_discovery(rep: Report, timeout: float) -> None:
     if listed is None:
         return
 
-    listed_usd = _atomic_to_usd(str(listed))
+    listed_usd = _atomic_to_usd(listed)
     if listed_usd is None:
-        return
+        try:
+            listed_usd = float(str(listed).lstrip("$"))
+        except ValueError:
+            return
     if rep.price_usd is not None and abs(listed_usd - rep.price_usd) > 1e-9:
         rep.add(
             "DISCOVERY_PRICE_MISMATCH", "MISMATCH",
