@@ -60,7 +60,9 @@ buyer hits. It never signs and never pays.</p>
 <script>
 const f=document.getElementById('f'),u=document.getElementById('u'),
 b=document.getElementById('b'),out=document.getElementById('out');
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const Q=String.fromCharCode(34);
+const esc=s=>String(s).split('&').join('&amp;').split('<').join('&lt;')
+  .split('>').join('&gt;').split(Q).join('&quot;');
 function render(d){
   if(d.error){out.innerHTML='<p class="err">'+esc(d.error)+'</p>';return}
   const c=d.challenge||{},p=c.price_usd;
